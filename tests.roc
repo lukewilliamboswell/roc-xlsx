@@ -25,6 +25,7 @@ main! = |_| {
 
 	Stdout.line!("== workbook and round-trip oracles")?
 	python = if (Cmd.check_available!("python3")) "python3" else "python"
+	run!(python, ["oracle/tables.py"])?
 	args = if (Cmd.check_available!("soffice")) ["oracle/check.py", "--soffice", "soffice"] else ["oracle/check.py"]
 	run!(python, args)
 }

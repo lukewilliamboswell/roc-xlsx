@@ -5,6 +5,30 @@ Read, edit, save, and create XLSX spreadsheets in pure Roc, with one module: `Xl
 - `Xlsx.open` reads a workbook's sheet list, shared strings and cell formats. Each sheet's rows are read lazily, one at a time, as typed cells.
 - `sheet.with_rows` replaces a worksheet's rows, and `workbook.to_bytes()` saves the workbook with every other part of the original package intact.
 - `Xlsx.create` writes a new workbook of typed values on any number of sheets.
+- `Xlsx.create_tables` writes keyed rows with fixed-point numbers and optional editable charts, connected shapes or picture previews.
+
+## Write a table with an editable chart
+
+See [the complete example](examples/tables.roc) for two sheets, duplicate display labels, a missing invoice and a withheld value.
+
+```roc
+bytes = Xlsx.create_tables([{
+    name: "Review",
+    table: {
+        columns: [{ key: "cost", label: "Freight", unit: Unit("USD") }],
+        rows: [{
+            key: "q2",
+            label: "Q2",
+            cells: [{ column: "cost", value: Number({ unscaled: 660, scale: 2 }) }],
+        }].iter(),
+    },
+    drawings: [Xlsx.chart({ series: ["cost"] })],
+}])?
+```
+
+Supply one keyed cell per column in column order. Text stays literal. A number has a signed integer coefficient, up to 15 significant digits and a scale from 0 through 18. The workbook displays 660 at scale 2 as 6.60. Keep longer identifiers as text. Missing and suppressed cells stay blank with a record on the Availability sheet. Reserve that name when the table contains gaps.
+
+Select series by key in the order you want them plotted. Use `kind: Lines` for a line chart. A chart needs 1 to 255 distinct numeric series with matching units. A diagram takes card bounds in device-independent pixels and links between card keys. For a static preview, supply a description, SVG and PNG from a trusted renderer. The writer checks the image signatures and embeds the original bytes. Choose previews explicitly.
 
 View the API documentation at [https://niclas-ahden.github.io/roc-xlsx/](https://niclas-ahden.github.io/roc-xlsx/). Release 0.2.7 has the earlier, text-only `Xlsx.create({ headers, rows })`; to use the API described here from this checkout, set the `xlsx` dependency in your app to the relative path to `package/main.roc`.
 

@@ -27,6 +27,7 @@ import xml.Element
 import xml.Node
 import Archive
 import Coordinate
+import TableDrawing
 
 Xlsx :: [].{
 
@@ -488,23 +489,11 @@ Xlsx :: [].{
 	## writes and decodes them; other readers show the sequence literally.
 	create : List({ name : Str, rows : List(List(Value)) }) -> Try(List(U8), CreateError)
 	create = |sheets| {
-		if sheets.is_empty() {
-			return Err(NoSheets)
-		}
-		var $names = Set.with_capacity(sheets.len())
-		for sheet in sheets {
-			sheet_name_problem(sheet.name) ? |problem| InvalidSheetName({ name: sheet.name, problem })
-			key = Archive.ascii_lowercase(sheet.name)
-			previous_count = $names.len()
-			$names = $names.insert(key)
-			if $names.len() == previous_count {
-				return Err(DuplicateSheetName(sheet.name))
-			}
-		}
 		names = sheets.map(|sheet| sheet.name)
+		validate_names(names)?
 		worksheets = sheets.map_with_index(|sheet, index| { sheet, index }).iter().map(
 			|{ sheet, index }| {
-				content = created_worksheet(sheet.name, sheet.rows)?
+				content = created_worksheet(sheet.name, sheet.rows, Raw)?
 				Ok({ path: "xl/worksheets/sheet${(index + 1).to_str()}.xml", content })
 			},
 		)
@@ -520,6 +509,200 @@ Xlsx :: [].{
 		metadata = package_parts(names)
 		Archive.create_streamed(metadata.iter().map(|part| Ok(part)).concat(worksheets))
 	}
+
+	## A structural table with unique keys and values in column order.
+	## Recreate its row iterator for each export. No platform types are required.
+	Table : TableDrawing.Table
+	TableColumn : TableDrawing.Column
+	TableRow : TableDrawing.Row
+	TableCell : TableDrawing.Cell
+	Drawing : TableDrawing.Drawing
+	ChartProps : TableDrawing.Chart
+	DiagramProps : TableDrawing.Diagram
+	PreviewProps : TableDrawing.Preview
+	TableSheet := { name : Str, table : Table, drawings : List(Drawing) ?? [] }
+
+	## Series are column keys. The first two worksheet columns hold row
+	## keys and labels. Labels are the category axis.
+	chart : ChartProps -> Drawing
+	chart = TableDrawing.chart
+
+	## Connect movable rectangular cards by key. All dimensions are DIPs.
+	diagram : DiagramProps -> Drawing
+	diagram = TableDrawing.diagram
+
+	## Embed an SVG preview and its PNG fallback with the same description.
+	## The caller supplies matching images from a trusted renderer.
+	preview : PreviewProps -> Drawing
+	preview = TableDrawing.preview
+
+	Location : { sheet : Str, row : Str, column : Str }
+	CreateTablesError : [
+		SheetError(CreateError),
+		DrawingError({ sheet : Str, problem : TableDrawing.Error }),
+		InvalidColumns(Str),
+		InvalidColumn({ sheet : Str, column : Str }),
+		InvalidRow({ sheet : Str, row : Str }),
+		NoRows(Str),
+		WrongColumn(Location),
+		NumericPrecision(Location),
+		InvalidScale(Location),
+	]
+
+	## Write editable worksheets and optional drawings. Decimal values have
+	## at most 15 significant digits and scale 0 through 18. Gaps stay blank
+	## with their reasons on an additional Availability sheet.
+	create_tables : List(TableSheet) -> Try(List(U8), CreateTablesError)
+	create_tables = |sheets| {
+		var $names = sheets.map(|sheet| sheet.name)
+		validate_names($names) ? SheetError
+		var $parts = []
+		var $types = []
+		var $serial = 1.U64
+		var $gaps = [[Text("Sheet"), Text("Row"), Text("Column"), Text("State"), Text("Reason")]]
+		var $index = 0.U64
+		for sheet in sheets {
+			$index = $index + 1
+			number = $index.to_str()
+			columns = sheet.table.columns
+			if columns.is_empty() or columns.len() > Coordinate.max_column.to_u64() - 2 {
+				return Err(InvalidColumns(sheet.name))
+			}
+			var $keys = Set.empty()
+			for column in columns {
+				if column.key.trim().is_empty() or $keys.contains(column.key) {
+					return Err(InvalidColumn({ sheet: sheet.name, column: column.key }))
+				}
+				$keys = $keys.insert(column.key)
+			}
+			var $seen = Set.empty()
+			var $rows = [[Text("Key"), Text("Label")].concat(columns.map(|column| Text(TableDrawing.heading(column))))]
+			var $bound = []
+			for row in sheet.table.rows {
+				if row.key.trim().is_empty() or $seen.contains(row.key) or row.cells.len() != columns.len() {
+					return Err(InvalidRow({ sheet: sheet.name, row: row.key }))
+				}
+				if $rows.len() >= Coordinate.max_row.to_u64() {
+					return Err(SheetError(UnwritableRow({ sheet: sheet.name, number: $rows.len() + 1, reason: Number })))
+				}
+				$seen = $seen.insert(row.key)
+				var $cells = [Text(row.key), Text(row.label)]
+				var $values = []
+				for cell in row.cells {
+					expected = columns.get($cells.len() - 2) ?? crash "Xlsx.create_tables: validated row width"
+					at = { sheet: sheet.name, row: row.key, column: expected.key }
+					if cell.column != expected.key {
+						return Err(WrongColumn(at))
+					}
+					value : Value
+					value = match cell.value {
+						Text(text) => Text(text)
+						Number(amount) => {
+							if amount.scale > 18 {
+								return Err(InvalidScale(at))
+							}
+							spelling = table_number(amount) ? |_| NumericPrecision(at)
+							Number(Number.from_str(spelling) ? |_| NumericPrecision(at))
+						}
+						Missing(_) | Suppressed => {
+							status = match cell.value {
+								Missing(reason) => { name: "Missing", reason }
+								_ => { name: "Suppressed", reason: "" }
+							}
+							$gaps = $gaps.append([Text(sheet.name), Text(row.key), Text(cell.column), Text(status.name), Text(status.reason)])
+							Blank
+						}
+					}
+					if !sheet.drawings.is_empty() {
+						datum = match value {
+							Text(text) => Label(text)
+							Number(amount) => Amount(amount.to_str())
+							Blank => Gap
+							_ => crash "Xlsx.create_tables: table only contains text, numbers or gaps"
+						}
+						$values = $values.append(datum)
+					}
+					$cells = $cells.append(value)
+				}
+				if !sheet.drawings.is_empty() {
+					$bound = $bound.append({ key: row.key, label: row.label, values: $values })
+				}
+				$rows = $rows.append($cells)
+			}
+			if $seen.is_empty() {
+				return Err(NoRows(sheet.name))
+			}
+			content = created_worksheet(sheet.name, $rows, if (sheet.drawings.is_empty()) TableOnly else WithDrawing) ? SheetError
+			$parts = $parts.append({ path: "xl/worksheets/sheet${number}.xml", content })
+			if !sheet.drawings.is_empty() {
+				result = TableDrawing.parts(
+					{ name: sheet.name, columns, rows: $bound },
+					{ drawings: sheet.drawings, number, next: $serial },
+				) ? |problem| DrawingError({ sheet: sheet.name, problem })
+				$parts = $parts.concat(result.parts)
+				$types = $types.concat(result.types)
+				$serial = result.next
+			}
+		}
+		if $gaps.len() > 1 {
+			$names = $names.append("Availability")
+			validate_names($names) ? SheetError
+			content = created_worksheet("Availability", $gaps, Raw) ? SheetError
+			$parts = $parts.append({ path: "xl/worksheets/sheet${$names.len().to_str()}.xml", content })
+		}
+		Ok(Archive.create(package_parts_with($names, { extra: $types, styles: stylesheet(decimal_formats) }).concat($parts)))
+	}
+
+}
+
+# Exact decimal spelling. Neither negation nor a floating point conversion
+# is needed, including at the lower end of the signed integer range.
+table_number : { unscaled : I128, scale : U8 } -> Try(Str, [Precision])
+table_number = |{ unscaled, scale }| {
+	var $significant = unscaled
+	while $significant != 0 and $significant % 10 == 0 {
+		$significant = $significant // 10
+	}
+	if $significant <= -1_000_000_000_000_000 or $significant >= 1_000_000_000_000_000 {
+		return Err(Precision)
+	}
+	spelling = unscaled.to_str()
+	if scale == 0 {
+		return Ok(spelling)
+	}
+	sign = if (unscaled < 0) "-" else ""
+	digits = spelling.drop_prefix("-").to_utf8()
+	width = scale.to_u64()
+	if digits.len() <= width {
+		padding = Str.repeat("0", width - digits.len())
+		return Ok("${sign}0.${padding}${spelling.drop_prefix("-")}")
+	}
+	cut = digits.len() - width
+	integral = Str.from_utf8(digits.take_first(cut)) ?? crash "table_number: signed integer digits"
+	fractional = Str.from_utf8(digits.drop_first(cut)) ?? crash "table_number: signed integer digits"
+	Ok("${sign}${integral}.${fractional}")
+}
+
+decimal_formats : List(Str)
+decimal_formats = List.repeat({}, 18).map_with_index(|_, index| "0.${Str.repeat("0", index + 1)}")
+
+validate_names : List(Str) -> Try({}, Xlsx.CreateError)
+validate_names = |names| {
+	if names.is_empty() {
+		return Err(NoSheets)
+	}
+	var $seen = Set.with_capacity(names.len())
+	for name in names {
+		sheet_name_problem(name) ? |problem| InvalidSheetName({ name: name, problem })
+		key = Archive.ascii_lowercase(name)
+		previous_count = $seen.len()
+		$seen = $seen.insert(key)
+		if $seen.len() == previous_count {
+			return Err(DuplicateSheetName(name))
+		}
+	}
+
+	Ok({})
 }
 
 # What reading a worksheet needs from the rest of the workbook.
@@ -3288,8 +3471,8 @@ append_row_number = |out, { digits, width }|
 
 # A created worksheet: rows of values from A1, blanks left out. Each row is
 # checked and written before the next is read.
-created_worksheet : Str, List(List(Xlsx.Value)) -> Try(List(U8), [UnwritableRow({ sheet : Str, number : U64, reason : [Number] }), UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate, ErrorCode] }), ..others])
-created_worksheet = |sheet, values| {
+created_worksheet : Str, List(List(Xlsx.Value)), [Raw, TableOnly, WithDrawing] -> Try(List(U8), [UnwritableRow({ sheet : Str, number : U64, reason : [Number] }), UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate, ErrorCode] }), ..others])
+created_worksheet = |sheet, values, mode| {
 	tags = row_tags("")
 	var $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<worksheet xmlns=\"${xmlns_spreadsheetml}\"><sheetData>".to_utf8()
 	row_count = values.len()
@@ -3315,7 +3498,13 @@ created_worksheet = |sheet, values| {
 					DateTime(date_time) => if (is_whole(date_time.serial().to_f64())) 1 else 2
 					_ => 0
 				}
-				style = created_formats.get(format) ?? { xf: 0, format: Code("General") }
+				style = match value {
+					Number(n) if mode != Raw => match n.to_str().split_first(".") {
+						Ok({ after, .. }) => { xf: after.count_utf8_bytes().to_u32_wrap() + 2, format: Code("General") }
+						Err(_) => { xf: 0, format: Code("General") }
+					}
+					_ => created_formats.get(format) ?? { xf: 0, format: Code("General") }
+				}
 				if $number.width == 0 {
 					$number = pack_row_number($index.to_u32_wrap())
 					$xml = append_row_number(append_bytes($xml, tags.row_open), $number).concat("\">".to_utf8())
@@ -3327,7 +3516,8 @@ created_worksheet = |sheet, values| {
 			$xml = append_bytes($xml, tags.row_close)
 		}
 	}
-	Ok($xml.concat("</sheetData></worksheet>".to_utf8()))
+	tail = if (mode == WithDrawing) "</sheetData><drawing xmlns:r=\"${xmlns_office_document}\" r:id=\"rId1\"/></worksheet>" else "</sheetData></worksheet>"
+	Ok($xml.concat(tail.to_utf8()))
 }
 
 is_whole : F64 -> Bool
@@ -3598,7 +3788,10 @@ render_document = |name, attributes, children|
 
 # The metadata parts of a created workbook, in archive order.
 package_parts : List(Str) -> List({ path : Str, content : List(U8) })
-package_parts = |names| {
+package_parts = |names| package_parts_with(names, { extra: [], styles: styles_xml })
+
+package_parts_with : List(Str), { extra : List(Node), styles : List(U8) } -> List(TableDrawing.Part)
+package_parts_with = |names, { extra, styles }| {
 	numbered = names.map_with_index(|name, index| { name, number: (index + 1).to_str() })
 	override = |part, kind| Node.element("Override", Dict.from_list([("PartName", part), ("ContentType", "${content_type_prefix}.${kind}+xml")]), [])
 	relationship = |id, kind, target| Node.element("Relationship", Dict.from_list([("Id", id), ("Type", "${xmlns_office_document}/${kind}"), ("Target", target)]), [])
@@ -3610,7 +3803,7 @@ package_parts = |names| {
 			Node.element("Default", Dict.from_list([("Extension", "xml"), ("ContentType", "application/xml")]), []),
 			override("/xl/workbook.xml", "sheet.main"),
 			override("/xl/styles.xml", "styles"),
-		].concat(numbered.map(|sheet| override("/xl/worksheets/sheet${sheet.number}.xml", "worksheet"))),
+		].concat(numbered.map(|sheet| override("/xl/worksheets/sheet${sheet.number}.xml", "worksheet"))).concat(extra),
 	)
 	package_rels = render_document("Relationships", Dict.single("xmlns", xmlns_relationships), [relationship("rId1", "officeDocument", "xl/workbook.xml")])
 	workbook = render_document(
@@ -3630,26 +3823,29 @@ package_parts = |names| {
 		{ path: "_rels/.rels", content: package_rels },
 		{ path: "xl/workbook.xml", content: workbook },
 		{ path: "xl/_rels/workbook.xml.rels", content: workbook_rels },
-		{ path: "xl/styles.xml", content: styles_xml },
+		{ path: "xl/styles.xml", content: styles },
 	]
 }
 
 # The stylesheet of a created workbook: the parts Excel requires, and the
 # cell formats of created_formats.
 styles_xml : List(U8)
-styles_xml = {
+styles_xml = stylesheet([])
+
+stylesheet : List(Str) -> List(U8)
+stylesheet = |formats| {
 	e = |name, attributes, children| Node.element(name, Dict.from_list(attributes), children)
 	xf = |id| e("xf", [("numFmtId", id), ("fontId", "0"), ("fillId", "0"), ("borderId", "0"), ("xfId", "0")].concat(if (id == "0") [] else [("applyNumberFormat", "1")]), [])
 	render_document(
 		"styleSheet",
 		Dict.single("xmlns", xmlns_spreadsheetml),
 		[
-			e("numFmts", [("count", "2")], [e("numFmt", [("numFmtId", "164"), ("formatCode", "yyyy-mm-dd")], []), e("numFmt", [("numFmtId", "165"), ("formatCode", "yyyy-mm-dd hh:mm:ss")], [])]),
+			e("numFmts", [("count", (formats.len() + 2).to_str())], [e("numFmt", [("numFmtId", "164"), ("formatCode", "yyyy-mm-dd")], []), e("numFmt", [("numFmtId", "165"), ("formatCode", "yyyy-mm-dd hh:mm:ss")], [])].concat(formats.map_with_index(|code, index| e("numFmt", [("numFmtId", (166 + index).to_str()), ("formatCode", code)], [])))),
 			e("fonts", [("count", "1")], [e("font", [], [e("sz", [("val", "11")], []), e("name", [("val", "Calibri")], [])])]),
 			e("fills", [("count", "2")], [e("fill", [], [e("patternFill", [("patternType", "none")], [])]), e("fill", [], [e("patternFill", [("patternType", "gray125")], [])])]),
 			e("borders", [("count", "1")], [e("border", [], ["left", "right", "top", "bottom", "diagonal"].map(|side| e(side, [], [])))]),
 			e("cellStyleXfs", [("count", "1")], [e("xf", [("numFmtId", "0"), ("fontId", "0"), ("fillId", "0"), ("borderId", "0")], [])]),
-			e("cellXfs", [("count", "3")], [xf("0"), xf("164"), xf("165")]),
+			e("cellXfs", [("count", (formats.len() + 3).to_str())], [xf("0"), xf("164"), xf("165")].concat(formats.map_with_index(|_, index| xf((166 + index).to_str())))),
 			e("cellStyles", [("count", "1")], [e("cellStyle", [("name", "Normal"), ("xfId", "0"), ("builtinId", "0")], [])]),
 		],
 	)
@@ -4221,9 +4417,9 @@ expect {
 ## An out-of-grid blank is skipped, and a value beyond the grid reports the row error first.
 expect {
 	rows = List.repeat([], Coordinate.max_row.to_u64() - 1).append([Number(2)])
-	written = created_worksheet("Sparse", rows.append([Blank]))?
+	written = created_worksheet("Sparse", rows.append([Blank]), Raw)?
 	text = Str.from_utf8_lossy(written)
-	beyond_grid = created_worksheet("Sparse", rows.append([IsoDate("invalid")]))
+	beyond_grid = created_worksheet("Sparse", rows.append([IsoDate("invalid")]), Raw)
 	text.contains("<row r=\"1048576\"><c r=\"A1048576\"><v>2.0</v></c></row></sheetData>")
 		and beyond_grid == Err(UnwritableRow({ sheet: "Sparse", number: 1_048_577, reason: Number }))
 }
@@ -4482,4 +4678,267 @@ expect {
 			read_shared_strings(part, {}) == expected
 		},
 	)
+}
+
+# Table authoring tests exercise the same public constructors an app calls.
+author_table : Xlsx.TableCell -> Xlsx.Table
+author_table = |amount| {
+	columns: [
+		{ key: "plan", label: "Q2", unit: Unit("USD") },
+		{ key: "forecast", label: "Q2", unit: Unit("USD") },
+		{ key: "note", label: "Details", unit: Unitless },
+	],
+	rows: [
+		{
+			key: "freight",
+			label: "East & <North>",
+			cells: [
+				{ column: "plan", value: Number({ unscaled: 600, scale: 2 }) },
+				{ column: "forecast", value: amount },
+				{ column: "note", value: Text("=literal") },
+			],
+		},
+		{
+			key: "tax",
+			label: "Tax",
+			cells: [
+				{ column: "plan", value: Missing("Invoice") },
+				{ column: "forecast", value: Suppressed },
+				{ column: "note", value: Text("other") },
+			],
+		},
+	].iter(),
+}
+
+## Chart ranges use stable keys and quoting, with no invented zero for a gap.
+expect {
+	bytes = Xlsx.create_tables([
+		{
+			name: "O'Brien East",
+			table: author_table(Number({ unscaled: -660, scale: 2 })),
+			drawings: [
+				Xlsx.chart({ series: ["forecast", "plan"] }),
+				Xlsx.chart({ series: ["plan"], kind: Lines }),
+			],
+		},
+	])?
+	chart = part_text(bytes, "xl/charts/chart1.xml")
+	lines = part_text(bytes, "xl/charts/chart2.xml")
+	book = Xlsx.open(bytes, {})?
+	rows = book.sheet("O'Brien East")?.read_rows()?
+	availability = book.sheet("Availability")?.read_rows()?
+	literal = match rows {
+		[_, first, last] => match (first.cells, last.cells) {
+			([_, _, _, number, text], [_, _, _]) => match (number.value, text.value, text.formula) {
+				(Number(n), Text("=literal"), Constant) => n.to_str() == "-6.60"
+				_ => Bool.False
+			}
+			_ => Bool.False
+		}
+		_ => Bool.False
+	}
+	actual = {
+		literal,
+		first_series: chart.contains("'O''Brien East'!$D$2:$D$3"),
+		cache: chart.contains("<c:v>-6.60</c:v>"),
+		lines: lines.contains("<c:lineChart>"),
+		gaps: availability.len(),
+		scale: part_text(bytes, "xl/styles.xml").contains("0.00"),
+	}
+	actual == { literal: Bool.True, first_series: Bool.True, cache: Bool.True, lines: Bool.True, gaps: 3, scale: Bool.True }
+}
+
+## Significant digits are checked before floating point conversion.
+expect {
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Number({ unscaled: 9007199254740993, scale: 0 })) }]) {
+		Err(NumericPrecision({ sheet: "Review", row: "freight", column: "forecast" })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+## Keep the fractional scale even at zero and preserve significant trailing zeros.
+expect {
+	actual = {
+		zero: table_number({ unscaled: 0, scale: 2 })?,
+		fraction: table_number({ unscaled: -3, scale: 4 })?,
+		large: table_number({ unscaled: 123456789012345000, scale: 2 })?,
+	}
+	actual == { zero: "0.00", fraction: "-0.0003", large: "1234567890123450.00" }
+}
+
+## A caller-supplied Availability sheet cannot hide reasons.
+expect {
+	match Xlsx.create_tables([{ name: "availability", table: author_table(Missing("missing")) }]) {
+		Err(SheetError(DuplicateSheetName("Availability"))) => Bool.True
+		_ => Bool.False
+	}
+}
+
+## Refuse a series requested twice, even if other display labels match.
+expect {
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Suppressed), drawings: [Xlsx.chart({ series: ["plan", "plan"] })] }]) {
+		Err(DrawingError({ problem: DuplicateSeries("plan"), .. })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+## A connector stays bound to the two cards. Pictures and diagrams coexist.
+expect {
+	bytes = Xlsx.create_tables([
+		{
+			name: "Review",
+			table: author_table(Suppressed),
+			drawings: [
+				Xlsx.diagram({
+					page: { width: 320, height: 180 },
+					cards: [
+						{ key: "a", label: "A & B", x: 5, y: 5, width: 80, height: 40 },
+						{ key: "b", label: "C", x: 120, y: 5, width: 80, height: 40 },
+					],
+					links: [{ from: "a", to: "b" }],
+				}),
+				Xlsx.preview({
+					description: "Trend",
+					svg: "<svg/>",
+					png: [
+						137,
+						80,
+						78,
+						71,
+						13,
+						10,
+						26,
+						10,
+						0,
+						0,
+						0,
+						13,
+						73,
+						72,
+						68,
+						82,
+						0,
+						0,
+						0,
+						1,
+						0,
+						0,
+						0,
+						1,
+						8,
+						0,
+						0,
+						0,
+						0,
+						58,
+						126,
+						155,
+						85,
+						0,
+						0,
+						0,
+						10,
+						73,
+						68,
+						65,
+						84,
+						120,
+						156,
+						99,
+						96,
+						0,
+						0,
+						0,
+						2,
+						0,
+						1,
+						72,
+						175,
+						164,
+						113,
+						0,
+						0,
+						0,
+						0,
+						73,
+						69,
+						78,
+						68,
+						174,
+						66,
+						96,
+						130,
+
+					],
+				}),
+			],
+		},
+	])?
+	body = part_text(bytes, "xl/drawings/drawing1.xml")
+	actual = {
+		source: body.contains("<a:stCxn"),
+		target: body.contains("<a:endCxn"),
+		label: body.contains("A &amp; B"),
+		image: body.contains("asvg:svgBlip"),
+		svg: part_text(bytes, "xl/media/preview2.svg"),
+	}
+	actual == { source: Bool.True, target: Bool.True, label: Bool.True, image: Bool.True, svg: "<svg/>" }
+}
+
+## Reject columns reordered independently of their keyed values.
+expect {
+	original = author_table(Suppressed)
+	table = { ..original, columns: original.columns.drop_first(2).concat(original.columns.take_first(2)) }
+	match Xlsx.create_tables([{ name: "Review", table }]) {
+		Err(WrongColumn({ sheet: "Review", row: "freight", column: "note" })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+expect {
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Number({ unscaled: 1, scale: 19 })) }]) {
+		Err(InvalidScale({ column: "forecast", .. })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+expect {
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Suppressed), drawings: [Xlsx.chart({ series: ["missing"] })] }]) {
+		Err(DrawingError({ problem: UnknownSeries("missing"), .. })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+expect {
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Suppressed), drawings: [Xlsx.chart({ series: ["plan", "note"] })] }]) {
+		Err(DrawingError({ problem: MixedUnits("note"), .. })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+expect {
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Suppressed), drawings: [Xlsx.chart({ series: ["note"] })] }]) {
+		Err(DrawingError({ problem: NonNumeric({ column: "note", .. }), .. })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+expect {
+	drawing = Xlsx.diagram({
+		page: { width: 320, height: 180 },
+		cards: [{ key: "a", label: "A", x: 5, y: 5, width: 80, height: 40 }],
+		links: [{ from: "a", to: "b" }],
+	})
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Suppressed), drawings: [drawing] }]) {
+		Err(DrawingError({ problem: InvalidConnection({ from: "a", to: "b" }), .. })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+expect {
+	drawing = Xlsx.preview({ description: "Truncated", svg: "<svg/>", png: [137, 80, 78, 71, 13, 10, 26, 10] })
+	match Xlsx.create_tables([{ name: "Review", table: author_table(Suppressed), drawings: [drawing] }]) {
+		Err(DrawingError({ problem: InvalidPreview("Review"), .. })) => Bool.True
+		_ => Bool.False
+	}
 }
